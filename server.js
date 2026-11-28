@@ -4,8 +4,23 @@ const cors = require('cors');
 const { Resend } = require('resend');
 
 const app = express();
-app.use(cors());
+// Only the live site may call this API from a browser. This does not stop non-browser clients.
+app.use(cors({ origin: ['https://pineydigital.com', 'https://www.pineydigital.com'] }));
 app.use(express.json());
+
+// shortcut: in-memory fixed window, per process; use a shared store if this runs on more than one instance
+function rateLimit(max, windowMs) {
+  const hits = new Map();
+  setInterval(() => hits.clear(), windowMs).unref();
+  return (req, res, next) => {
+    // Railway's proxy sets X-Real-IP to the visitor's address
+    const ip = req.get('x-real-ip') || req.socket.remoteAddress;
+    const count = (hits.get(ip) || 0) + 1;
+    hits.set(ip, count);
+    if (count > max) return res.status(429).json({ error: 'Too many requests. Please try again later.' });
+    next();
+  };
+}
 
 const resend = new Resend(process.env.RESEND_API_KEY);
 
@@ -201,14 +216,48 @@ LEAD_DATA:{"name":"...","email":"...","phone":"...","industry":"...","needsPlatf
 
 Use "" for any fields not yet collected. Phone is always optional.`;
 
-const conversations = {};
+const MAX_MESSAGE_LENGTH = 2000;
+const MAX_HISTORY = 30;
+const MAX_SESSIONS = 1000;
+const SESSION_TTL_MS = 60 * 60 * 1000;
 
-app.post('/api/chat', async (req, res) => {
+// Ordered by last use, oldest first
+const conversations = new Map();
+
+function getHistory(sessionId) {
+  const now = Date.now();
+  const session = conversations.get(sessionId);
+  conversations.delete(sessionId);
+  const history = session && now - session.lastSeen < SESSION_TTL_MS ? session.history : [];
+  for (const [id, other] of conversations) {
+    if (now - other.lastSeen < SESSION_TTL_MS && conversations.size < MAX_SESSIONS) break;
+    conversations.delete(id);
+  }
+  conversations.set(sessionId, { history, lastSeen: now });
+  return history;
+}
+
+function addToHistory(history, role, content) {
+  history.push({ role, content });
+  if (history.length > MAX_HISTORY) history.splice(0, history.length - MAX_HISTORY);
+}
+
+// Anything typed by a visitor (or written by the model) is escaped before it goes into email HTML
+const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g,
+  (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const oneLine = (value) => String(value ?? '').replace(/[\r\n]+/g, ' ');
+
+app.post('/api/chat', rateLimit(20, 60 * 1000), async (req, res) => {
   const { message, sessionId } = req.body;
-  if (!message || !sessionId) return res.status(400).json({ error: 'message and sessionId required' });
+  if (typeof message !== 'string' || typeof sessionId !== 'string' || !message || !sessionId) {
+    return res.status(400).json({ error: 'message and sessionId required' });
+  }
+  if (message.length > MAX_MESSAGE_LENGTH || sessionId.length > 100) {
+    return res.status(400).json({ error: 'message or sessionId too long' });
+  }
 
-  if (!conversations[sessionId]) conversations[sessionId] = [];
-  conversations[sessionId].push({ role: 'user', content: message });
+  const history = getHistory(sessionId);
+  addToHistory(history, 'user', message);
 
   try {
     const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -222,14 +271,14 @@ app.post('/api/chat', async (req, res) => {
         max_tokens: 1024,
         messages: [
           { role: 'system', content: SYSTEM_PROMPT },
-          ...conversations[sessionId],
+          ...history,
         ],
       }),
     });
 
     const data = await response.json();
     const assistantMessage = data.choices[0].message.content;
-    conversations[sessionId].push({ role: 'assistant', content: assistantMessage });
+    addToHistory(history, 'assistant', assistantMessage);
 
     let leadData = null;
     let cleanMessage = assistantMessage;
@@ -257,7 +306,8 @@ app.post('/api/chat', async (req, res) => {
   }
 });
 
-async function sendLeadEmail(lead) {
+async function sendLeadEmail(rawLead) {
+  const lead = Object.fromEntries(Object.entries(rawLead).map(([key, value]) => [key, escapeHtml(value)]));
   const isConsult = lead.type === 'consultation';
 
   const row = (label, value) => value
@@ -268,8 +318,8 @@ async function sendLeadEmail(lead) {
     from: `Piney Digital Assistant <${FROM_EMAIL}>`,
     to: YOUR_EMAIL,
     subject: isConsult
-      ? `📅 Consultation Request — ${lead.name}`
-      : `🎯 New Qualified Lead — ${lead.name}`,
+      ? `📅 Consultation Request — ${oneLine(rawLead.name)}`
+      : `🎯 New Qualified Lead — ${oneLine(rawLead.name)}`,
     html: `
       <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;">
         <div style="background:linear-gradient(135deg,#1e4d2b,#2d7a47);padding:24px;border-radius:12px 12px 0 0;">
@@ -317,16 +367,23 @@ async function sendLeadEmail(lead) {
       </div>`,
   });
   if (sent.error) throw new Error(`Resend rejected lead email: ${sent.error.message || JSON.stringify(sent.error)}`);
-  console.log(`✉️ Lead email sent: ${lead.name} (${lead.email})`);
+  console.log(`✉️ Lead email sent: ${rawLead.name} (${rawLead.email})`);
 }
 
 // ── CONTACT FORM ENDPOINT ─────────────────────────────────────
-app.post('/api/contact', async (req, res) => {
+app.post('/api/contact', rateLimit(5, 10 * 60 * 1000), async (req, res) => {
   const { name, email, phone, package: packageType, budget, business, message, 'sms-consent': smsConsent } = req.body;
 
   if (!name || !email || !message) {
     return res.status(400).json({ error: 'Name, email, and message are required' });
   }
+  const fields = [name, email, phone, packageType, budget, business, message, smsConsent];
+  if (fields.some((value) => value !== undefined && typeof value !== 'string')) {
+    return res.status(400).json({ error: 'Fields must be text' });
+  }
+  const safe = Object.fromEntries(
+    Object.entries({ name, email, phone, business, message }).map(([key, value]) => [key, escapeHtml(value)])
+  );
 
   try {
     const row = (label, value) => value
@@ -334,12 +391,12 @@ app.post('/api/contact', async (req, res) => {
       : '';
 
     // Handle both 'package' and 'budget' fields (web-dev form uses budget)
-    const packageInterest = packageType || budget || '';
+    const packageInterest = escapeHtml(packageType || budget);
 
     const sent = await resend.emails.send({
       from: `Piney Digital Contact <${FROM_EMAIL}>`,
       to: YOUR_EMAIL,
-      subject: `📬 New Contact Form Submission — ${name}`,
+      subject: `📬 New Contact Form Submission — ${oneLine(name)}`,
       html: `
         <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;">
           <div style="background:linear-gradient(135deg,#1e4d2b,#2d7a47);padding:24px;border-radius:12px 12px 0 0;">
@@ -350,21 +407,21 @@ app.post('/api/contact', async (req, res) => {
             <h3 style="margin:0 0 12px;color:#1e4d2b;font-size:15px;">👤 Contact Info</h3>
             <table style="width:100%;border-collapse:collapse;background:#fff;padding:12px;border-radius:8px;border:1px solid #e5e7eb;">
               <tbody>
-                ${row('Name', name)}
-                ${row('Email', `<a href="mailto:${email}" style="color:#1e4d2b;">${email}</a>`)}
-                ${row('Phone', phone ? `<a href="tel:${phone}" style="color:#1e4d2b;">${phone}</a>` : '')}
+                ${row('Name', safe.name)}
+                ${row('Email', `<a href="mailto:${safe.email}" style="color:#1e4d2b;">${safe.email}</a>`)}
+                ${row('Phone', phone ? `<a href="tel:${safe.phone}" style="color:#1e4d2b;">${safe.phone}</a>` : '')}
                 ${row('Package/Budget', packageInterest)}
-                ${row('Business', business)}
+                ${row('Business', safe.business)}
                 ${row('SMS Consent', smsConsent === 'yes' ? '✅ Yes, opted in for SMS' : 'No')}
               </tbody>
             </table>
             <h3 style="margin:20px 0 12px;color:#1e4d2b;font-size:15px;">💬 Message</h3>
             <div style="background:#fff;padding:14px;border-radius:8px;border:1px solid #e5e7eb;">
-              <p style="margin:0;line-height:1.6;color:#374151;white-space:pre-wrap;">${message}</p>
+              <p style="margin:0;line-height:1.6;color:#374151;white-space:pre-wrap;">${safe.message}</p>
             </div>
             <div style="text-align:center;margin-top:24px;display:flex;gap:12px;justify-content:center;">
-              <a href="mailto:${email}" style="background:#1e4d2b;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:600;">Reply to ${name}</a>
-              ${phone ? `<a href="tel:${phone}" style="background:#f0fdf4;color:#1e4d2b;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:600;border:1px solid #86efac;">Call ${name}</a>` : ''}
+              <a href="mailto:${safe.email}" style="background:#1e4d2b;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:600;">Reply to ${safe.name}</a>
+              ${phone ? `<a href="tel:${safe.phone}" style="background:#f0fdf4;color:#1e4d2b;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:600;border:1px solid #86efac;">Call ${safe.name}</a>` : ''}
             </div>
             <p style="color:#9ca3af;font-size:12px;text-align:center;margin-top:20px;">Sent from Piney Digital Contact Form • pineydigital.com</p>
           </div>
@@ -377,11 +434,6 @@ app.post('/api/contact', async (req, res) => {
     console.error('Contact form error:', error);
     res.status(500).json({ error: 'Failed to send message. Please try again.' });
   }
-});
-
-app.delete('/api/chat/:sessionId', (req, res) => {
-  delete conversations[req.params.sessionId];
-  res.json({ success: true });
 });
 
 const PORT = process.env.PORT || 3001;
